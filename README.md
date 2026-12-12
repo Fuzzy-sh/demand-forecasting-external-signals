@@ -16,7 +16,7 @@ forecasting backtest lies to you**, each one measured rather than asserted:
 > [`src/generate.py`](src/generate.py) — no proprietary or employer data. The generator
 > is documented, seeded, and encodes the pathologies deliberately, with the true lead
 > times hidden from the modelling code so lag recovery is a real problem.
-> `python run_analysis.py` reproduces every number below.
+> `python run_analysis.py` and `python run_boosting.py` reproduce every number below.
 
 ---
 
@@ -224,11 +224,71 @@ should *not* be automated — lag selection, for the reason in §2 above.
 
 ---
 
+## A third pass: XGBoost and LightGBM
+
+[`run_boosting.py`](run_boosting.py) and [`src/boosting.py`](src/boosting.py) put the two
+most-used gradient-boosting libraries through the **identical** honest pipeline: same
+features, same 71 rolling origins, same seasonal-naive benchmark.
+
+**Tuning without peeking.** Hyperparameters are chosen by an *inner* rolling-origin backtest
+on the 24 months **before** the first forecast, then frozen. Tuning on the outer backtest
+would be the same selection leak measured for lags in §2. Small grids on purpose (8 settings
+each): with ~80 training rows a big search mostly fits noise.
+
+```
+xgboost  best: max_depth 2, learning_rate 0.03, n_estimators 400   (inner MAE 49.1)
+lightgbm best: num_leaves 4, learning_rate 0.03, n_estimators 400   (inner MAE 45.3)
+```
+
+Both picked the **simplest, slowest-learning** corner of the grid — what small data asks for.
+
+| Model | MAE | MASE | Direction acc. |
+|---|---:|---:|---:|
+| **Ridge** | 49.9 | **0.826** | 0.800 |
+| Ridge + LightGBM average | 50.1 | 0.829 | 0.771 |
+| LightGBM, tuned | 54.4 | 0.899 | 0.757 |
+| LightGBM, defaults | 55.5 | 0.917 | 0.743 |
+| XGBoost, tuned | 56.9 | 0.941 | 0.686 |
+| scikit-learn GBM | 57.8 | 0.956 | 0.743 |
+| XGBoost, defaults | 59.0 | 0.976 | 0.686 |
+| Seasonal naive | 60.5 | 1.000 | 0.786 |
+
+What it shows:
+
+- **Every boosting model beats the baseline, none beats ridge.** 155 months and a seasonal,
+  mostly linear signal favour a regularised linear model. Boosting earns its keep with many
+  series, many rows and real interactions; this series has none of those.
+- **Tuning helped both** (XGBoost 0.976 → 0.941, LightGBM 0.917 → 0.899), and the defaults
+  are the worst of each library: depth 6 / 31 leaves is far too flexible for ~100 rows.
+- **Leakage hits boosting at least as hard:** 15.6% overstated for XGBoost, 9.8% for LightGBM
+  (ridge 11.5%, scikit-learn GBM 13.5% in §1). Flexible models exploit leaked columns readily.
+- **On the decision, the average wins.** The ridge + LightGBM average (declared before the
+  run, not picked after) has the best "build inventory next month?" score:
+
+| Model | Precision | Recall | F1 |
+|---|---:|---:|---:|
+| **Ridge + LightGBM average** | 0.71 | 0.67 | **0.69** |
+| Ridge | 0.64 | 0.60 | 0.62 |
+| LightGBM, tuned | 0.64 | 0.60 | 0.62 |
+| XGBoost, tuned | 0.67 | 0.53 | 0.59 |
+| Seasonal naive | 0.56 | 0.67 | 0.61 |
+
+- **What drives the trees:** season (`month_cos`: 25% of XGBoost gain, 35% of LightGBM),
+  last month and same month last year, then `precipitation_lag5`. Gain share is a rough guide,
+  not a causal effect.
+
+Caveats: one seed, one series, and the tuned settings sit on the edge of the grid, so an even
+simpler model might do slightly better. The ordering (ridge ≥ tuned LightGBM > tuned XGBoost >
+defaults) is the finding, not the third decimal place.
+
+---
+
 ## Running it
 
 ```bash
 pip install -r requirements.txt
 python run_analysis.py        # ~90 seconds; regenerates data, figures, all metrics
+python run_boosting.py        # ~1 minute; XGBoost + LightGBM study (data/boosting_*.csv)
 ```
 
 Or work through [`notebooks/01_demand_forecasting.ipynb`](notebooks/01_demand_forecasting.ipynb).
@@ -240,7 +300,9 @@ src/features.py    calendar, target history, external lags, segment margins
 src/leakage.py     lag selection (train-only vs full-series), timing audit
 src/models.py      seasonal-naive & drift baselines, ridge, GBM, rolling-origin
                    backtest, MASE, threshold events, residual intervals
-run_analysis.py    end-to-end run producing every number in this README
+src/boosting.py    XGBoost / LightGBM constructors, train-window-only tuning, gain importance
+run_analysis.py    end-to-end run producing the numbers in sections 1-4
+run_boosting.py    XGBoost and LightGBM through the same honest backtest
 ```
 
 ## Honest limitations
